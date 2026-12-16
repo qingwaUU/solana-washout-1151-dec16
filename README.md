@@ -23,10 +23,19 @@ drawdown below the 8h and 24h highs; entries come in two tiers:
 - **Shallow tier**: 6h return at/below -2.5% with the last hour flat or
   up (the dip has stopped falling). Sized at 21% of equity. A symbol
   qualifying for both is bought as deep.
-- Candidates are ranked by washout depth — the smaller of 1.2× the 8h
-  drawdown and the 24h drawdown, deepest first, symbol name breaking
-  ties — and bought while cash, exposure room and position slots last.
-  Held symbols are never added to.
+- Candidates are ranked by volatility-adjusted washout depth — the
+  smaller of 1.2× the 8h drawdown and the 24h drawdown, divided by
+  0.004 plus the 12h hourly-return volatility, deepest first, symbol
+  name breaking ties — and bought while cash, exposure room and
+  position slots last. Held symbols are never added to.
+- **Shallow reserve**: shallow-tier entries are skipped while held
+  positions already exceed 60% of equity, keeping room for a deep
+  washout instead of filling the book with shallow dips.
+- **Swap rotation**: when a fresh deep candidate appears and at least
+  four positions are held, the least washed held name (largest 24h
+  return) is sold if it is in profit and its 24h return beats the
+  freshest deep candidate's by more than 2 points — one swap per bar,
+  freeing cash and a slot for the deeper washout.
 - **Activity floor**: from scored bar 34, if fewer than 12 orders have
   been sent in total, every fourth bar the deepest available symbol is
   bought at 6% of equity so the entry keeps a minimum trade count.
@@ -35,7 +44,7 @@ drawdown below the 8h and 24h highs; entries come in two tiers:
 
 - Tiered exits, checked before any entry each bar. Deep tier: take
   profit above +3.6%, stop below -4.0%, a 2.0% trailing exit armed once
-  the peak gain passes +1.8%, and a 30-bar time stop. Shallow tier:
+  the peak gain passes +1.8%, and a 40-bar time stop. Shallow tier:
   take profit above +2.5%, stop below -3.0%, a 1.8% trailing exit armed
   above +1.0%, and a 21-bar time stop. Exits sell the full position.
 - Cooldown after every exit before the symbol can be bought again:
@@ -48,7 +57,7 @@ drawdown below the 8h and 24h highs; entries come in two tiers:
 
 ## Local results
 
-On the local dev replay this strategy nets approximately +$1,010 on the
+On the local dev replay this strategy nets approximately +$1,064 on the
 10,000 USDC paper capital.
 
 ## How to run
