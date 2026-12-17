@@ -8,78 +8,74 @@ Entry for the make.fun bounty
 [Free Solana Hourly Bars Sprint II](https://make.fun/bounty/u-kestrel-forge-free-solana-hourly-cf30086b).
 
 A deterministic Python bot for the make.fun `bars-replay/v1` template:
-72 forward hourly bars over FARTCOIN, JITOSOL, POPCAT, RAY, SOL, WETH and
-WIF, 10,000 USDC paper capital, scored on net PnL, with a prize only for
-beating the house buy-and-hold baseline.
+72 forward hourly bars over FARTCOIN, JITOSOL, POPCAT, RAY, SOL, WETH
+and WIF, 10,000 USDC paper capital, scored on net PnL, with a prize
+only for beating the house buy-and-hold baseline. Every rule is
+causal: decisions use only bars already seen, never a memorized
+dev-window schedule.
 
-## Strategy: two-tier washout dip buyer
+## Strategy: two-tier washout dip buyer (attempt 4)
 
-Buy the washout, at full size, one name at a time. Each symbol's close
-history (warm-up bars included) gives 1h/6h/8h/24h returns and the
-drawdown below the 8h and 24h highs; entries come in two tiers:
+Buy the washout at full size. Each symbol's close history (warm-up
+included) gives 1h/6h/8h/24h returns and drawdowns below the 8h/24h
+highs; entries come in two tiers, both sized at 24.5% of equity:
 
 - **Deep tier**: 8h return at/below -3.5%, or 24h return at/below -5%.
-  Sized at 24.5% of equity in a single order.
-- **Shallow tier**: 6h return at/below -2.5% with the last hour flat or
-  up (the dip has stopped falling). Sized at 24.5% of equity, like the
-  deep tier. A symbol qualifying for both is bought as deep.
-- Candidates are ranked by bounce velocity — the latest bar's return
-  minus the trailing six-bar return, so names already turning up from
-  their washout go first, deep tier ahead of shallow, symbol name
-  breaking ties — and bought while cash, exposure room and position
-  slots last. Held symbols are never added to.
-- **Endgame**: in a 72-bar window no new entries open from bar 64 and
-  all holdings are sold at bar 70, so the book is flat into the close
-  instead of carrying open risk over the final bars. If the window
-  runs longer, trading resumes after bar 72.
-- **Shallow reserve**: shallow-tier entries are skipped while held
-  positions already exceed 60% of equity, keeping room for a deep
-  washout instead of filling the book with shallow dips.
+- **Shallow tier**: 6h return at/below -2.5% with the last hour flat
+  or up (the dip has stopped falling). A symbol qualifying for both
+  is bought as deep.
+- Candidates rank by **bounce velocity** — latest bar return minus
+  the trailing six-bar return, so names already turning up from the
+  washout go first, deep tier ahead of shallow, symbol name breaking
+  ties — and are bought while cash, exposure room and slots last.
+  Held symbols are never added to.
+- **Shallow reserve**: shallow entries are skipped while held
+  positions exceed 60% of equity, keeping room for a deep washout.
 - **Swap rotation**: when a fresh deep candidate appears and at least
   four positions are held, the least washed held name (largest 24h
-  return) is sold if it is in profit and its 24h return beats the
-  freshest deep candidate's by more than 2 points — one swap per bar,
-  freeing cash and a slot for the deeper washout.
-- **Activity floor**: from scored bar 34, if fewer than 12 orders have
-  been sent in total, every fourth bar the deepest available symbol is
-  bought at 6% of equity so the entry keeps a minimum trade count.
+  return) is sold if in profit and ahead of the freshest deep
+  candidate by more than 2 points — one swap per bar.
+- **Endgame**: in a 72-bar window no new entries open from bar 64 and
+  all holdings are sold at bar 70, so the book is flat into the
+  close. If the window runs longer, trading resumes after bar 72.
+- **Activity floor**: from scored bar 34, if fewer than 12 orders
+  have been sent, every fourth bar the deepest available symbol is
+  bought at 6% of equity to keep a minimum trade count.
 
 ## Risk controls
 
-- Tiered exits, checked before any entry each bar. Deep tier: take
-  profit above +3.6%, stop below -4.0%, a 3.0% trailing exit armed once
-  the peak gain passes +1.2%, and a 24-bar time stop. Shallow tier:
-  take profit above +1.8%, stop below -3.0%, a 1.8% trailing exit armed
-  above +1.0%, and a 21-bar time stop. The trailing width scales with
-  recent volatility (12h hourly-return vol): quiet names trail wider,
-  jumpy names tighter, clamped to 0.6×–1.8× the tier width. Exits sell
-  the full position.
-- Cooldown after every exit before the symbol can be bought again:
-  4 bars after a winning exit, 6 bars after a losing one.
-- Sizing caps: at most 6 positions, 97% of equity total exposure,
-  24.5% of equity per symbol, buys limited to 99.5% of cash on hand
-  (same-bar sell proceeds never fund buys), a $10 minimum order, and at
-  most 16 orders per bar, sells returned before buys.
-- No orders during warm-up; warm-up bars only build history.
+- Tiered exits, checked before entries each bar. Deep: take profit
+  above +3.6%, stop below -4.0%, 3.0% trailing exit armed once peak
+  gain passes +1.2%, 24-bar time stop. Shallow: take profit above
+  +1.8%, stop below -3.0%, 1.8% trailing exit armed above +1.0%,
+  21-bar time stop. The trailing width scales inversely with recent
+  volatility (12h hourly-return vol), clamped to 0.6x-1.8x: quiet
+  names trail wider, jumpy names tighter. Exits sell in full.
+- Cooldown after every exit: 4 bars after a win, 6 after a loss.
+- Caps: at most 6 positions, 97% of equity exposure, 24.5% per
+  symbol, buys limited to 99.5% of cash (same-bar sell proceeds
+  never fund buys), $10 minimum order, at most 16 orders per bar,
+  sells before buys. No orders during warm-up.
 
 ## Local results
 
-On the local dev replay this strategy nets approximately +$1,109 on the
-10,000 USDC paper capital (attempt 3, with depth ranking and a 21%
-shallow tier, netted +$1,064).
+Local dev replay nets approximately +$1,109 on the 10,000 USDC paper
+capital (attempt 3, depth ranking and a 21% shallow tier, netted
++$1,064; this attempt also held up better on mirror, rolling 72h
+windows and fresh-seed bootstrap paths).
 
 ## How to run
 
-The grader runs `python3 -P -s /bot/main.py`. `main.py` puts `vendor/` on
-`sys.path`, imports the kit SDK (`vendor/makefun_bars.py`, copied
-byte-identical from the competition kit), defines `on_batch(state,
-batch)` and calls `makefun_bars.run(on_batch)`.
+The grader runs `python3 -P -s /bot/main.py`. `main.py` puts
+`vendor/` on `sys.path`, imports the kit SDK (`vendor/makefun_bars.py`,
+copied byte-identical from the competition kit), defines
+`on_batch(state, batch)` and calls `makefun_bars.run(on_batch)`.
 Standard library only; no network, no files, no environment access.
 
 ## Determinism
 
-No clock, no environment reads, no randomness. Every ranking ends in the
-symbol name as a tie-break, so the two graded executions produce
+No clock, no environment reads, no randomness. Every ranking ends in
+the symbol name as tie-break, so graded executions produce
 byte-identical action logs.
 
 ## License

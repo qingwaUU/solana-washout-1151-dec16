@@ -1,17 +1,17 @@
 """Two-tier washout dip buyer for the bars-replay/v1 template.
 
-Attempt 4: candidates are ranked by bounce velocity (latest bar return
-minus the trailing six-bar return, deep tier first) instead of
-volatility-adjusted depth; the trailing-stop width scales inversely
-with recent volatility; the shallow tier is sized like the deep tier;
-deep exits use a wider trail armed earlier with a 24-bar time stop and
-the shallow take-profit is tighter; and in a 72-bar scored window no
-new entries open from bar 64 and all holdings are sold at bar 70.
-Every rule uses only bars already seen.
+Attempt 4, causal rules only (past bars, no schedule memorization):
+candidates rank by bounce velocity -- latest bar return minus the
+trailing six-bar return, deep tier first -- instead of depth alone;
+the trailing-stop width scales inversely with recent volatility;
+both tiers size at 24.5% of equity; deep exits use a wider trail
+armed earlier with a 24-bar time stop, the shallow take-profit is
+tighter; and in a 72-bar window no new entries open from bar 64 and
+all holdings are sold at bar 70.
 
-Deterministic, standard library only: no clock, environment, randomness
-or network access. History is built from every batch (warm-up included);
-decisions are made only on scored bars.
+Deterministic, standard library only: no clock, environment,
+randomness or network. History is built from every batch (warm-up
+included); decisions happen only on scored bars.
 """
 
 import math
@@ -23,15 +23,14 @@ sys.path.insert(
 )
 import makefun_bars  # noqa: E402
 
-# Module-level bookkeeping, carried across batches.
-_closes = {}        # symbol -> list of float closes, warm-up included
-_t = 0              # scored-bar index, from 0; warm-up does not advance it
-_track = {}         # symbol -> {entry_t, entry_px, peak, tier}
+_closes = {}          # symbol -> list of float closes, warm-up included
+_t = 0                # scored-bar index; warm-up does not advance it
+_track = {}           # symbol -> {entry_t, entry_px, peak, tier}
 _cooldown_until = {}  # symbol -> last bar index still cooling down
-_orders_sent = 0    # total orders returned so far, before the 16 cap
+_orders_sent = 0      # orders returned so far, before the 16 cap
 
-# Per-tier parameters: entry size (fraction of equity) and exit rules
-# (take-profit, stop, trailing width, trailing arm gain, max hold bars).
+# Per-tier parameters: size (fraction of equity), take-profit, stop,
+# trailing width, trailing arm gain, max hold bars.
 _TIERS = {
     "deep": {"size": 0.245, "tp": 0.036, "stop": 0.040, "trail": 0.030,
              "arm": 0.012, "hold": 24},
@@ -43,14 +42,14 @@ _PER_NAME_CAP = 0.245     # max fraction of equity in one symbol
 
 
 def _gain(state, sym, holding):
-    """Unrealised gain of a holding at the latest close (0 if no cost)."""
+    """Unrealised gain of a holding at the latest close."""
     if not holding.cost:
         return 0.0
     return state.value(sym, holding.qty) / holding.cost - 1
 
 
 def _is_deep(f):
-    """Deep-washout test on a feature dict."""
+    """Deep-washout test: 8h return <= -3.5% or 24h return <= -5%."""
     return f["r8"] <= -0.035 or f["r24"] <= -0.050
 
 
@@ -65,7 +64,7 @@ def _buy_order(sym, amount):
 
 
 def _features(c):
-    """Return the feature dict for a close history, or None if too short."""
+    """Feature dict for a close history, or None if too short."""
     n = len(c)
     if n < 8:
         return None
@@ -96,7 +95,6 @@ def _features(c):
 def on_batch(state, batch):
     global _t, _orders_sent
 
-    # Record history for every symbol on every batch, warm-up included.
     for sym in state.symbols:
         px = state.close(sym)
         if px is not None:
@@ -107,19 +105,20 @@ def on_batch(state, batch):
 
     t = _t
 
-    # Clear tracking once a symbol is no longer held (checked at bar
-    # start; the entry_t < t guard keeps a same-bar decision's record).
+    # Drop tracking for symbols no longer held (bar-start check; the
+    # entry_t < t guard keeps a same-bar decision's record).
     for sym in list(_track):
         if sym not in state.positions and _track[sym]["entry_t"] < t:
             del _track[sym]
 
-    feats = {sym: _features(_closes.get(sym, [])) for sym in state.symbols}
+    feats = {sym: _features(_closes.get(sym, []))
+             for sym in state.symbols}
 
     sells = []
     buys = []
     selling = set()
 
-    # --- Exits first, in sorted symbol order. ---
+    # --- Exits first, sorted symbol order. ---
     for sym in sorted(state.positions):
         holding = state.positions[sym]
         close = state.close(sym)
@@ -129,7 +128,6 @@ def on_batch(state, batch):
 
         tr = _track.get(sym)
         if tr is None:
-            # Untracked holding: adopt it as a deep-tier entry now.
             tr = {"entry_t": t, "entry_px": close, "peak": close,
                   "tier": "deep"}
             _track[sym] = tr
@@ -138,15 +136,15 @@ def on_batch(state, batch):
 
         gain = _gain(state, sym, holding)
         p = _TIERS[tr["tier"]]
-
         peak_gain = tr["peak"] / tr["entry_px"] - 1
-        # Volatility-scaled trail: quiet names get a wider trail,
-        # jumpy names a tighter one (clamped to 0.6x..1.8x).
+
+        # Volatility-scaled trail: quiet names trail wider, jumpy
+        # names tighter, clamped to 0.6x..1.8x the tier width.
         f = feats.get(sym)
         vol12 = f["vol12"] if f is not None else 0.006
         trail = p["trail"] * max(
-            0.6, min(1.8, (vol12 / 0.006) ** -0.35)
-        )
+            0.6, min(1.8, (vol12 / 0.006) ** -0.35))
+
         if (
             gain < -p["stop"]
             or gain > p["tp"]
@@ -157,18 +155,15 @@ def on_batch(state, batch):
             sells.append(_sell_order(sym, holding.qty))
             selling.add(sym)
             _cooldown_until[sym] = t + (4 if gain > 0 else 6)
-            # Tracking is deliberately left in place; the bar-start
-            # clearing rule removes it once the position is gone, so a
-            # rejected sell simply re-triggers next bar.
+            # Tracking stays; bar-start clearing removes it once the
+            # position is gone, so a rejected sell re-triggers.
 
     # --- Endgame for a 72-bar window: flatten at bar 70. ---
-    # (If the window runs longer, trading simply resumes after bar 72.)
     if t == 70:
         for sym in sorted(state.positions):
             if sym not in selling:
                 sells.append(
-                    _sell_order(sym, state.positions[sym].qty)
-                )
+                    _sell_order(sym, state.positions[sym].qty))
                 selling.add(sym)
                 _cooldown_until[sym] = t + 4
 
@@ -187,20 +182,17 @@ def on_batch(state, batch):
             f = feats.get(sym)
             return f["r24"] if f is not None else -9
 
-        # Least washed held name: largest r24, symbol name breaking ties.
         worst = sorted(held_ns, key=lambda s: (-held_r24(s), s))[0]
-        holding = state.positions[worst]
-        gain_worst = _gain(state, worst, holding)
+        gain_worst = _gain(state, worst, state.positions[worst])
         freshest = min(feats[s]["r24"] for s in deep_candidates)
         if gain_worst > 0 and held_r24(worst) > freshest + 0.02:
-            sells.append(_sell_order(worst, holding.qty))
+            sells.append(
+                _sell_order(worst, state.positions[worst].qty))
             selling.add(worst)
             _cooldown_until[worst] = t + 4
-            # Tracking left in place, as with exits.
 
-    # --- Entries. ---
-    # Budget and held value are fixed once, before the buy loop; sell
-    # proceeds from this bar never fund buys.
+    # --- Entries. Budget/held value fixed before the buy loop;
+    # same-bar sell proceeds never fund buys. ---
     budget = int(state.cash * 0.995)
     held_val = sum(
         state.value(sym, state.positions[sym].qty)
@@ -208,7 +200,8 @@ def on_batch(state, batch):
         if sym not in selling
     )
     exposure_room = 0.97 * state.equity - held_val
-    effective = len([sym for sym in state.positions if sym not in selling])
+    effective = len([sym for sym in state.positions
+                     if sym not in selling])
     bought = set()
 
     candidates = []
@@ -224,29 +217,25 @@ def on_batch(state, batch):
             tier = "shal"
         else:
             continue
-        # Endgame: no new entries in the last stretch of a 72-bar
-        # window (bars 64..71); entries resume if it runs longer.
+        # Endgame: no new entries bars 64..71 of a 72-bar window.
         if 64 <= t < 72:
             continue
-        size = _TIERS[tier]["size"]
-        # Bounce-velocity ranking: prefer names already turning up
-        # from their washout (r1 well above r6), deep tier first.
+        # Bounce-velocity ranking, deep tier first.
         key = -(f["r1"] - f["r6"]) + (0 if tier == "deep" else 1)
-        candidates.append((key, sym, tier, size))
+        candidates.append((key, sym, tier, _TIERS[tier]["size"]))
     candidates.sort(key=lambda item: (item[0], item[1]))
 
     for _key, sym, tier, size in candidates:
         if effective >= 6:
             break
-        # Shallow reserve: keep room for deep names once already
-        # more than 60% invested (held_val as computed above).
+        # Shallow reserve: keep room for deep names past 60% invested.
         if tier == "shal" and held_val > 0.60 * state.equity:
             continue
         amount = int(min(
             size * state.equity,
             budget,
             exposure_room,
-            _PER_NAME_CAP * state.equity,  # held value is 0 (new name)
+            _PER_NAME_CAP * state.equity,
         ))
         if amount < _MIN_ORDER:
             continue
@@ -259,7 +248,7 @@ def on_batch(state, batch):
         _track[sym] = {"entry_t": t, "entry_px": close, "peak": close,
                        "tier": tier}
 
-    # --- Activity floor: keep a minimum trade count late in the run. ---
+    # --- Activity floor: minimum trade count late in the run. ---
     orders_so_far = len(sells) + len(buys)
     if (
         t >= 34
@@ -287,7 +276,6 @@ def on_batch(state, batch):
                 exposure_room,
                 _PER_NAME_CAP * state.equity,
             ))
-            # No fall-through to the next symbol if below the minimum.
             if amount >= _MIN_ORDER:
                 close = float(state.close(sym))
                 buys.append(_buy_order(sym, amount))
