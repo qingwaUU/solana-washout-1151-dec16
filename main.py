@@ -4,8 +4,10 @@ Attempt 4: candidates are ranked by bounce velocity (latest bar return
 minus the trailing six-bar return, deep tier first) instead of
 volatility-adjusted depth; the trailing-stop width scales inversely
 with recent volatility; the shallow tier is sized like the deep tier;
-and in a 72-bar scored window no new entries open from bar 64 and all
-holdings are sold at bar 70. Every rule uses only bars already seen.
+deep exits use a wider trail armed earlier with a 24-bar time stop and
+the shallow take-profit is tighter; and in a 72-bar scored window no
+new entries open from bar 64 and all holdings are sold at bar 70.
+Every rule uses only bars already seen.
 
 Deterministic, standard library only: no clock, environment, randomness
 or network access. History is built from every batch (warm-up included);
@@ -31,9 +33,9 @@ _orders_sent = 0    # total orders returned so far, before the 16 cap
 # Per-tier parameters: entry size (fraction of equity) and exit rules
 # (take-profit, stop, trailing width, trailing arm gain, max hold bars).
 _TIERS = {
-    "deep": {"size": 0.245, "tp": 0.036, "stop": 0.040, "trail": 0.020,
-             "arm": 0.018, "hold": 40},
-    "shal": {"size": 0.245, "tp": 0.025, "stop": 0.030, "trail": 0.018,
+    "deep": {"size": 0.245, "tp": 0.036, "stop": 0.040, "trail": 0.030,
+             "arm": 0.012, "hold": 24},
+    "shal": {"size": 0.245, "tp": 0.018, "stop": 0.030, "trail": 0.018,
              "arm": 0.010, "hold": 21},
 }
 _MIN_ORDER = 10_000_000   # $10 in quote units

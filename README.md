@@ -47,9 +47,9 @@ drawdown below the 8h and 24h highs; entries come in two tiers:
 ## Risk controls
 
 - Tiered exits, checked before any entry each bar. Deep tier: take
-  profit above +3.6%, stop below -4.0%, a 2.0% trailing exit armed once
-  the peak gain passes +1.8%, and a 40-bar time stop. Shallow tier:
-  take profit above +2.5%, stop below -3.0%, a 1.8% trailing exit armed
+  profit above +3.6%, stop below -4.0%, a 3.0% trailing exit armed once
+  the peak gain passes +1.2%, and a 24-bar time stop. Shallow tier:
+  take profit above +1.8%, stop below -3.0%, a 1.8% trailing exit armed
   above +1.0%, and a 21-bar time stop. The trailing width scales with
   recent volatility (12h hourly-return vol): quiet names trail wider,
   jumpy names tighter, clamped to 0.6×–1.8× the tier width. Exits sell
@@ -64,7 +64,7 @@ drawdown below the 8h and 24h highs; entries come in two tiers:
 
 ## Local results
 
-On the local dev replay this strategy nets approximately +$1,085 on the
+On the local dev replay this strategy nets approximately +$1,109 on the
 10,000 USDC paper capital (attempt 3, with depth ranking and a 21%
 shallow tier, netted +$1,064).
 
