@@ -1,272 +1,260 @@
-"""Attempt 5: washout rotation with a slower deep clock.
+"""Attempt 6: washout rotation, full-size fifth slot.
 
-The book buys capitulation: names whose hourly tape has already
-washed out over 8/24 bars (deep tier) or dipped hard over 6 bars
-and stopped falling (shallow tier). Fresh candidates are ranked
-by bounce velocity, the gap between the last bar and the trailing
-six, so a name that is already turning is bought before one that
-is merely cheap. Exits are tiered take-profit / stop / volatility
-scaled trailing / time stop. Versus attempt 4 the deep time stop
-runs 26 bars instead of 24, the endgame flatten fires at bar 68
-instead of 70, and the book holds at most five names at once.
+Same capitulation book as attempt 5, with four execution fixes
+found by local dev+mirror+bootstrap validation:
 
-Everything is causal and deterministic: no clock, environment,
-network or randomness is consulted, and every ranking falls back
-to the symbol name so replays are byte-identical.
+* exposure ceiling 99.5% instead of 97%, so the fifth concurrent
+  position fills at its full 24.5% size instead of being clipped
+  by the ceiling (five slots want 122.5% of equity in total);
+* shallow tier needs a deeper six-bar dip (-2.8% instead of
+  -2.5%) before it spends a slot;
+* deep trailing stop arms later (peak gain 1.5% instead of
+  1.2%), letting deep bounces run a little further;
+* endgame entry freeze starts at bar 66 instead of 64, while
+  the flatten still fires at bar 68.
+
+The strategy itself: buy names that have already washed out
+(deep tier: -3.5% over 8 bars or -5% over 24; shallow tier:
+-2.8% over 6 bars with the last bar flat or up), ranked by
+bounce velocity so names already turning go first. Exits are
+per-tier take-profit, stop, volatility-scaled trailing stop and
+time stop. Everything is causal and deterministic; ties break
+on symbol name so replays are byte-identical.
 """
 
 import math
 import os
 import sys
 
-_VENDOR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "vendor")
-if _VENDOR not in sys.path:
-    sys.path.insert(0, _VENDOR)
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                    "vendor"))
 import makefun_bars  # noqa: E402
 
-# Per-tier exit and sizing rules.
-TIERS = {
-    #          size   tp     stop   trail  arm    hold_bars
-    "deep": (0.245, 0.036, 0.040, 0.030, 0.012, 26),
+# tier -> (size, take_profit, stop, trail, trail_arm, hold_bars)
+RULES = {
+    "deep": (0.245, 0.036, 0.040, 0.030, 0.015, 26),
     "shal": (0.245, 0.018, 0.030, 0.018, 0.010, 21),
 }
-SLOT_LIMIT = 5            # concurrent positions, attempt 5
-EXPOSURE_LIMIT = 0.97     # fraction of equity that may be invested
-PER_NAME_LIMIT = 0.245    # fraction of equity in any one symbol
-SMALLEST_ORDER = 10_000_000   # $10 in quote units
-FLATTEN_BAR = 68          # sell everything here in a 72-bar window
-NO_ENTRY_FROM = 64        # first bar of the endgame entry freeze
-WINDOW_BARS = 72
+MAX_SLOTS = 5
+MAX_EXPOSURE = 0.995
+MAX_PER_NAME = 0.245
+MIN_ORDER = 10_000_000          # $10 in quote units
+FREEZE_FROM = 66                # no new entries from this bar
+FLATTEN_AT = 68                 # sell everything on this bar
+WINDOW = 72
+SHALLOW_RESERVE = 0.60          # shallow blocked above this held
+DEEP_DIP_8 = -0.035             # deep tier: 8-bar washout
+DEEP_DIP_24 = -0.050            # deep tier: 24-bar washout
+SHALLOW_DIP_6 = -0.028          # shallow tier: 6-bar dip
 
 
-class Ledger:
-    """Everything the bot remembers between batches."""
+class Book:
+    """State carried between batches."""
 
     def __init__(self):
-        self.closes = {}     # symbol -> [close, ...] incl. warm-up
-        self.bar_index = 0   # scored bars seen so far
-        self.entries = {}    # symbol -> [bar, entry_px, peak_px, tier]
-        self.banned_until = {}  # symbol -> last bar it may not re-enter
-        self.orders_sent = 0
+        self.history = {}       # symbol -> closes, warm-up incl.
+        self.bar = 0            # scored bars processed
+        self.opened = {}        # symbol -> [bar, entry, peak, tier]
+        self.cooling = {}       # symbol -> last barred bar
+        self.sent = 0           # orders sent so far
 
 
-ledger = Ledger()
+book = Book()
 
 
-def change(now, before):
+def pct(now, before):
     return now / before - 1.0
 
 
-def features(closes):
-    """Trailing returns, drawdowns and hourly volatility.
-
-    Returns None until at least eight closes are known.
-    """
+def snapshot(closes):
+    """Trailing returns and volatility; None before 8 closes."""
     if len(closes) < 8:
         return None
     last = closes[-1]
 
-    def back(hours):
-        anchor = closes[-1 - hours] if len(closes) > hours else closes[0]
-        return change(last, anchor)
+    def lookback(hours):
+        anchor = closes[-1 - hours] if len(closes) > hours \
+            else closes[0]
+        return pct(last, anchor)
 
-    recent = [change(closes[i], closes[i - 1])
-              for i in range(max(1, len(closes) - 12), len(closes))]
-    if len(recent) > 2:
-        mean = sum(recent) / len(recent)
-        vol = math.sqrt(sum((x - mean) ** 2 for x in recent)
-                        / len(recent))
+    moves = [pct(closes[i], closes[i - 1])
+             for i in range(max(1, len(closes) - 12), len(closes))]
+    if len(moves) > 2:
+        mean = sum(moves) / len(moves)
+        vol = math.sqrt(
+            sum((m - mean) ** 2 for m in moves) / len(moves))
     else:
         vol = 0.0
-    return {
-        "r1": back(1),
-        "r6": back(6),
-        "r8": back(8),
-        "r24": back(24),
-        "dd8": change(last, max(closes[-8:])),
-        "dd24": change(last, max(closes[-24:])),
-        "vol": vol,
-    }
+    return {"r1": lookback(1), "r6": lookback(6),
+            "r8": lookback(8), "r24": lookback(24),
+            "dd8": pct(last, max(closes[-8:])),
+            "dd24": pct(last, max(closes[-24:])), "vol": vol}
 
 
-def is_deep(feat):
-    """Deep washout: hard down over 8 bars, or over 24."""
-    return feat["r8"] <= -0.035 or feat["r24"] <= -0.050
+def deep_signal(snap):
+    return snap["r8"] <= DEEP_DIP_8 or snap["r24"] <= DEEP_DIP_24
 
 
-def is_shallow(feat):
-    """Shallow dip: down over 6 bars but no longer falling."""
-    return feat["r6"] <= -0.025 and feat["r1"] >= 0
+def shallow_signal(snap):
+    return snap["r6"] <= SHALLOW_DIP_6 and snap["r1"] >= 0
 
 
-def sell_order(symbol, qty):
-    return {"side": "sell", "symbol": symbol, "qty": qty,
-            "max_slippage_bps": 10000}
-
-
-def buy_order(symbol, notional):
-    return {"side": "buy", "symbol": symbol,
-            "notional_quote_units": notional,
-            "max_slippage_bps": 10000}
-
-
-def gain_of(state, symbol):
+def position_gain(state, symbol):
     holding = state.positions[symbol]
     if not holding.cost:
         return 0.0
     return state.value(symbol, holding.qty) / holding.cost - 1.0
 
 
-def cooling_down(symbol, t):
-    return t <= ledger.banned_until.get(symbol, -1)
+def barred(symbol, t):
+    return t <= book.cooling.get(symbol, -1)
 
 
-def collect_exits(state, feats, t):
-    """Tier exits first, then the bar-68 flatten.
+def exit_orders(state, snaps, t):
+    """Tier exits, then the bar-68 flatten.
 
-    Returns (orders, symbols_being_sold). A symbol sold here is
-    barred from re-entry for 4 bars after a win, 6 after a loss.
+    Winners cool down 4 bars, losers 6. Returns the orders and
+    the set of symbols being sold this bar.
     """
-    orders = []
-    leaving = set()
+    orders, leaving = [], set()
     for symbol in sorted(state.positions):
         close = state.close(symbol)
         if close is None:
             continue
         close = float(close)
-        record = ledger.entries.get(symbol)
-        if record is None:
-            record = [t, close, close, "deep"]
-            ledger.entries[symbol] = record
-        if close > record[2]:
-            record[2] = close
-        _size, take_profit, stop, trail, arm, hold = TIERS[record[3]]
-        feat = feats.get(symbol)
-        vol = feat["vol"] if feat else 0.006
+        record = book.opened.setdefault(
+            symbol, [t, close, close, "deep"])
+        record[2] = max(record[2], close)
+        _size, tp, stop, trail, arm, hold = RULES[record[3]]
+        snap = snaps.get(symbol)
+        vol = snap["vol"] if snap else 0.006
         # Quiet tape trails wider, jumpy tape tighter.
         width = trail * max(0.6, min(1.8, (vol / 0.006) ** -0.35))
-        gain = gain_of(state, symbol)
-        peak_gain = change(record[2], record[1])
-        timed_out = t - record[0] >= hold
-        trailed_out = (close < record[2] * (1 - width)
-                       and peak_gain > arm)
-        if gain < -stop or gain > take_profit or trailed_out \
-                or timed_out:
-            orders.append(sell_order(symbol,
-                                     state.positions[symbol].qty))
+        gain = position_gain(state, symbol)
+        peak_gain = pct(record[2], record[1])
+        if gain < -stop or gain > tp \
+                or t - record[0] >= hold \
+                or (close < record[2] * (1 - width)
+                    and peak_gain > arm):
+            orders.append({"side": "sell", "symbol": symbol,
+                           "qty": state.positions[symbol].qty,
+                           "max_slippage_bps": 10000})
             leaving.add(symbol)
-            ledger.banned_until[symbol] = t + (4 if gain > 0 else 6)
-    if t == FLATTEN_BAR:
+            book.cooling[symbol] = t + (4 if gain > 0 else 6)
+    if t == FLATTEN_AT:
         for symbol in sorted(state.positions):
             if symbol not in leaving:
-                orders.append(sell_order(
-                    symbol, state.positions[symbol].qty))
+                orders.append(
+                    {"side": "sell", "symbol": symbol,
+                     "qty": state.positions[symbol].qty,
+                     "max_slippage_bps": 10000})
                 leaving.add(symbol)
-                ledger.banned_until[symbol] = t + 4
+                book.cooling[symbol] = t + 4
     return orders, leaving
 
 
-def rotation_victim(state, feats, t, leaving):
-    """Name to sell so a fresh deep washout can take its slot.
+def rotation_victim(state, snaps, t, leaving):
+    """Sell the least-washed winner for a fresh deep washout.
 
-    Only when at least four names are held: the least washed
-    winner (largest 24-bar return, still in profit) goes, and
-    only if it sits more than two points above the freshest
-    deep candidate. One rotation per bar.
+    Only with at least four names held, the victim in profit and
+    more than two points above the freshest deep candidate on
+    24-bar return. One rotation per bar.
     """
     held = [s for s in state.positions if s not in leaving]
     fresh = [s for s in state.symbols
-             if feats.get(s) and s not in state.positions
-             and s not in leaving and not cooling_down(s, t)
-             and is_deep(feats[s])]
+             if snaps.get(s) and s not in state.positions
+             and s not in leaving and not barred(s, t)
+             and deep_signal(snaps[s])]
     if not fresh or len(held) < 4:
         return None
 
     def r24(symbol):
-        feat = feats.get(symbol)
-        return feat["r24"] if feat else -9
+        snap = snaps.get(symbol)
+        return snap["r24"] if snap else -9
 
     victim = sorted(held, key=lambda s: (-r24(s), s))[0]
-    freshest = min(r24(s) for s in fresh)
-    if gain_of(state, victim) > 0 and r24(victim) > freshest + 0.02:
-        ledger.banned_until[victim] = t + 4
+    if position_gain(state, victim) > 0 \
+            and r24(victim) > min(r24(s) for s in fresh) + 0.02:
+        book.cooling[victim] = t + 4
         return victim
     return None
 
 
-def collect_entries(state, feats, t, leaving):
+def entry_orders(state, snaps, t, leaving):
     """Buy ranked washout candidates while slots and cash last.
 
-    Deep tier ranks ahead of shallow; inside a tier the fastest
-    bounce velocity (r1 - r6) goes first. Shallow entries are
-    skipped once held value passes 60% of equity, reserving room
-    for a deep washout. No entries open in bars 64..71.
+    Deep before shallow; inside a tier, fastest bounce velocity
+    (r1 - r6) first. Shallow entries stop once held value passes
+    60% of equity, reserving room for a deep washout. No entries
+    in bars 66..71.
     """
-    cash_budget = int(state.cash * 0.995)
+    budget = int(state.cash * 0.995)
     held_value = sum(state.value(s, state.positions[s].qty)
                      for s in state.positions if s not in leaving)
-    exposure_room = EXPOSURE_LIMIT * state.equity - held_value
-    open_slots = SLOT_LIMIT - len(
+    room = MAX_EXPOSURE * state.equity - held_value
+    slots = MAX_SLOTS - len(
         [s for s in state.positions if s not in leaving])
-    orders = []
-    bought = set()
-    in_freeze = NO_ENTRY_FROM <= t < WINDOW_BARS
+    frozen = FREEZE_FROM <= t < WINDOW
+    orders, bought = [], set()
 
-    candidates = []
+    ranked = []
     for symbol in state.symbols:
-        feat = feats.get(symbol)
-        if feat is None or symbol in state.positions \
-                or symbol in leaving or cooling_down(symbol, t) \
-                or in_freeze:
+        snap = snaps.get(symbol)
+        if snap is None or symbol in state.positions \
+                or symbol in leaving or barred(symbol, t) \
+                or frozen:
             continue
-        if is_deep(feat):
+        if deep_signal(snap):
             tier = "deep"
-        elif is_shallow(feat):
+        elif shallow_signal(snap):
             tier = "shal"
         else:
             continue
-        velocity = feat["r1"] - feat["r6"]
-        candidates.append((tier != "deep", -velocity, symbol, tier))
-    candidates.sort()
+        ranked.append((tier != "deep", -(snap["r1"] - snap["r6"]),
+                       symbol, tier))
+    ranked.sort()
 
-    for _is_shallow, _neg_velocity, symbol, tier in candidates:
-        if open_slots <= 0:
+    for _shallow, _velocity, symbol, tier in ranked:
+        if slots <= 0:
             break
-        if tier == "shal" and held_value > 0.60 * state.equity:
+        if tier == "shal" and held_value > SHALLOW_RESERVE \
+                * state.equity:
             continue
-        notional = int(min(TIERS[tier][0] * state.equity, cash_budget,
-                           exposure_room,
-                           PER_NAME_LIMIT * state.equity))
-        if notional < SMALLEST_ORDER:
+        notional = int(min(RULES[tier][0] * state.equity, budget,
+                           room, MAX_PER_NAME * state.equity))
+        if notional < MIN_ORDER:
             continue
         price = float(state.close(symbol))
-        orders.append(buy_order(symbol, notional))
+        orders.append({"side": "buy", "symbol": symbol,
+                       "notional_quote_units": notional,
+                       "max_slippage_bps": 10000})
         bought.add(symbol)
-        cash_budget -= notional
-        exposure_room -= notional
-        open_slots -= 1
-        ledger.entries[symbol] = [t, price, price, tier]
+        budget -= notional
+        room -= notional
+        slots -= 1
+        book.opened[symbol] = [t, price, price, tier]
 
     # Activity floor: late in the run, if too few orders have
     # been sent, buy the deepest available name at 6% every
     # fourth bar so the trade count stays meaningful.
-    if t >= 34 and not in_freeze and t % 4 == 0 and open_slots > 0 \
-            and ledger.orders_sent + len(orders) < 12:
+    if t >= 34 and not frozen and t % 4 == 0 and slots > 0 \
+            and book.sent + len(orders) < 12:
         pool = [s for s in state.symbols
-                if feats.get(s) and s not in state.positions
+                if snaps.get(s) and s not in state.positions
                 and s not in leaving and s not in bought
-                and not cooling_down(s, t)]
+                and not barred(s, t)]
         if pool:
             pick = sorted(pool, key=lambda s: (
-                min(feats[s]["dd8"], feats[s]["dd24"]), s))[0]
-            notional = int(min(0.06 * state.equity, cash_budget,
-                               exposure_room,
-                               PER_NAME_LIMIT * state.equity))
-            if notional >= SMALLEST_ORDER:
+                min(snaps[s]["dd8"], snaps[s]["dd24"]), s))[0]
+            notional = int(min(0.06 * state.equity, budget, room,
+                               MAX_PER_NAME * state.equity))
+            if notional >= MIN_ORDER:
                 price = float(state.close(pick))
-                orders.append(buy_order(pick, notional))
-                ledger.entries[pick] = [t, price, price, "deep"]
+                orders.append({"side": "buy", "symbol": pick,
+                               "notional_quote_units": notional,
+                               "max_slippage_bps": 10000})
+                book.opened[pick] = [t, price, price, "deep"]
     return orders
 
 
@@ -275,27 +263,30 @@ def on_batch(state, batch):
     for symbol in state.symbols:
         price = state.close(symbol)
         if price is not None:
-            ledger.closes.setdefault(symbol, []).append(float(price))
+            book.history.setdefault(symbol, []).append(
+                float(price))
     if state.warming_up:
         return []
-    t = ledger.bar_index
-    for symbol in list(ledger.entries):
+    t = book.bar
+    for symbol in list(book.opened):
         if symbol not in state.positions \
-                and ledger.entries[symbol][0] < t:
-            del ledger.entries[symbol]
-    feats = {s: features(ledger.closes.get(s, []))
+                and book.opened[symbol][0] < t:
+            del book.opened[symbol]
+    snaps = {s: snapshot(book.history.get(s, []))
              for s in state.symbols}
 
-    sells, leaving = collect_exits(state, feats, t)
-    victim = rotation_victim(state, feats, t, leaving)
+    sells, leaving = exit_orders(state, snaps, t)
+    victim = rotation_victim(state, snaps, t, leaving)
     if victim is not None:
-        sells.append(sell_order(victim, state.positions[victim].qty))
+        sells.append({"side": "sell", "symbol": victim,
+                      "qty": state.positions[victim].qty,
+                      "max_slippage_bps": 10000})
         leaving.add(victim)
-    buys = collect_entries(state, feats, t, leaving)
+    buys = entry_orders(state, snaps, t, leaving)
 
     orders = (sells + buys)[:16]
-    ledger.orders_sent += len(orders)
-    ledger.bar_index += 1
+    book.sent += len(orders)
+    book.bar += 1
     return orders
 
 
