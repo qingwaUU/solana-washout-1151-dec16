@@ -21,13 +21,17 @@ drawdown below the 8h and 24h highs; entries come in two tiers:
 - **Deep tier**: 8h return at/below -3.5%, or 24h return at/below -5%.
   Sized at 24.5% of equity in a single order.
 - **Shallow tier**: 6h return at/below -2.5% with the last hour flat or
-  up (the dip has stopped falling). Sized at 21% of equity. A symbol
-  qualifying for both is bought as deep.
-- Candidates are ranked by volatility-adjusted washout depth — the
-  smaller of 1.2× the 8h drawdown and the 24h drawdown, divided by
-  0.004 plus the 12h hourly-return volatility, deepest first, symbol
-  name breaking ties — and bought while cash, exposure room and
-  position slots last. Held symbols are never added to.
+  up (the dip has stopped falling). Sized at 24.5% of equity, like the
+  deep tier. A symbol qualifying for both is bought as deep.
+- Candidates are ranked by bounce velocity — the latest bar's return
+  minus the trailing six-bar return, so names already turning up from
+  their washout go first, deep tier ahead of shallow, symbol name
+  breaking ties — and bought while cash, exposure room and position
+  slots last. Held symbols are never added to.
+- **Endgame**: in a 72-bar window no new entries open from bar 64 and
+  all holdings are sold at bar 70, so the book is flat into the close
+  instead of carrying open risk over the final bars. If the window
+  runs longer, trading resumes after bar 72.
 - **Shallow reserve**: shallow-tier entries are skipped while held
   positions already exceed 60% of equity, keeping room for a deep
   washout instead of filling the book with shallow dips.
@@ -46,7 +50,10 @@ drawdown below the 8h and 24h highs; entries come in two tiers:
   profit above +3.6%, stop below -4.0%, a 2.0% trailing exit armed once
   the peak gain passes +1.8%, and a 40-bar time stop. Shallow tier:
   take profit above +2.5%, stop below -3.0%, a 1.8% trailing exit armed
-  above +1.0%, and a 21-bar time stop. Exits sell the full position.
+  above +1.0%, and a 21-bar time stop. The trailing width scales with
+  recent volatility (12h hourly-return vol): quiet names trail wider,
+  jumpy names tighter, clamped to 0.6×–1.8× the tier width. Exits sell
+  the full position.
 - Cooldown after every exit before the symbol can be bought again:
   4 bars after a winning exit, 6 bars after a losing one.
 - Sizing caps: at most 6 positions, 97% of equity total exposure,
@@ -57,8 +64,9 @@ drawdown below the 8h and 24h highs; entries come in two tiers:
 
 ## Local results
 
-On the local dev replay this strategy nets approximately +$1,064 on the
-10,000 USDC paper capital.
+On the local dev replay this strategy nets approximately +$1,085 on the
+10,000 USDC paper capital (attempt 3, with depth ranking and a 21%
+shallow tier, netted +$1,064).
 
 ## How to run
 

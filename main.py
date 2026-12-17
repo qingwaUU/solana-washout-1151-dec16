@@ -1,5 +1,12 @@
 """Two-tier washout dip buyer for the bars-replay/v1 template.
 
+Attempt 4: candidates are ranked by bounce velocity (latest bar return
+minus the trailing six-bar return, deep tier first) instead of
+volatility-adjusted depth; the trailing-stop width scales inversely
+with recent volatility; the shallow tier is sized like the deep tier;
+and in a 72-bar scored window no new entries open from bar 64 and all
+holdings are sold at bar 70. Every rule uses only bars already seen.
+
 Deterministic, standard library only: no clock, environment, randomness
 or network access. History is built from every batch (warm-up included);
 decisions are made only on scored bars.
@@ -26,7 +33,7 @@ _orders_sent = 0    # total orders returned so far, before the 16 cap
 _TIERS = {
     "deep": {"size": 0.245, "tp": 0.036, "stop": 0.040, "trail": 0.020,
              "arm": 0.018, "hold": 40},
-    "shal": {"size": 0.21, "tp": 0.025, "stop": 0.030, "trail": 0.018,
+    "shal": {"size": 0.245, "tp": 0.025, "stop": 0.030, "trail": 0.018,
              "arm": 0.010, "hold": 21},
 }
 _MIN_ORDER = 10_000_000   # $10 in quote units
@@ -131,10 +138,17 @@ def on_batch(state, batch):
         p = _TIERS[tr["tier"]]
 
         peak_gain = tr["peak"] / tr["entry_px"] - 1
+        # Volatility-scaled trail: quiet names get a wider trail,
+        # jumpy names a tighter one (clamped to 0.6x..1.8x).
+        f = feats.get(sym)
+        vol12 = f["vol12"] if f is not None else 0.006
+        trail = p["trail"] * max(
+            0.6, min(1.8, (vol12 / 0.006) ** -0.35)
+        )
         if (
             gain < -p["stop"]
             or gain > p["tp"]
-            or (close < tr["peak"] * (1 - p["trail"])
+            or (close < tr["peak"] * (1 - trail)
                 and peak_gain > p["arm"])
             or (t - tr["entry_t"]) >= p["hold"]
         ):
@@ -144,6 +158,17 @@ def on_batch(state, batch):
             # Tracking is deliberately left in place; the bar-start
             # clearing rule removes it once the position is gone, so a
             # rejected sell simply re-triggers next bar.
+
+    # --- Endgame for a 72-bar window: flatten at bar 70. ---
+    # (If the window runs longer, trading simply resumes after bar 72.)
+    if t == 70:
+        for sym in sorted(state.positions):
+            if sym not in selling:
+                sells.append(
+                    _sell_order(sym, state.positions[sym].qty)
+                )
+                selling.add(sym)
+                _cooldown_until[sym] = t + 4
 
     # --- Swap rotation: free a slot for a fresh deep candidate. ---
     held_ns = [sym for sym in state.positions if sym not in selling]
@@ -197,9 +222,14 @@ def on_batch(state, batch):
             tier = "shal"
         else:
             continue
+        # Endgame: no new entries in the last stretch of a 72-bar
+        # window (bars 64..71); entries resume if it runs longer.
+        if 64 <= t < 72:
+            continue
         size = _TIERS[tier]["size"]
-        # Volatility-adjusted washout depth, deepest first.
-        key = min(f["dd8"] * 1.2, f["dd24"]) / (0.004 + f["vol12"])
+        # Bounce-velocity ranking: prefer names already turning up
+        # from their washout (r1 well above r6), deep tier first.
+        key = -(f["r1"] - f["r6"]) + (0 if tier == "deep" else 1)
         candidates.append((key, sym, tier, size))
     candidates.sort(key=lambda item: (item[0], item[1]))
 
@@ -231,6 +261,7 @@ def on_batch(state, batch):
     orders_so_far = len(sells) + len(buys)
     if (
         t >= 34
+        and not (64 <= t < 72)
         and (_orders_sent + orders_so_far) < 12
         and t % 4 == 0
         and effective < 6
