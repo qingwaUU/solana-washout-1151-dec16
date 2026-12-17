@@ -1,10 +1,14 @@
-"""Washout rotation bot, attempt 4 (bars-replay/v1).
+"""Washout rotation bot, attempt 5 (bars-replay/v1).
 
 Idea: capitulation bounces are ranked by how fast a name is already
 turning up (bounce velocity), exits trail wider in quiet tape and
 tighter in jumpy tape, and the book flattens into the close of a
-72-bar window. All inputs are bars already seen; nothing is fitted
-to a particular dev window's timestamps.
+72-bar window. Attempt 5 keeps that skeleton and retunes the
+execution: deep positions get two extra bars to mature (hold 26),
+the endgame flatten moves two bars earlier (bar 68), and at most
+five positions run at once so capital concentrates in the
+highest-velocity names. All inputs are bars already seen; nothing
+is fitted to a particular dev window's timestamps.
 
 Stdlib only, deterministic, no clock/env/network/randomness.
 """
@@ -19,10 +23,10 @@ import makefun_bars  # noqa: E402
 
 # tier -> (size, take_profit, stop, trail, arm, max_hold)
 RULES = {
-    "deep": (0.245, 0.036, 0.040, 0.030, 0.012, 24),
+    "deep": (0.245, 0.036, 0.040, 0.030, 0.012, 26),
     "shal": (0.245, 0.018, 0.030, 0.018, 0.010, 21),
 }
-MAX_POSITIONS = 6
+MAX_POSITIONS = 5
 MAX_EXPOSURE = 0.97
 NAME_CAP = 0.245
 MIN_NOTIONAL = 10_000_000  # $10
@@ -96,7 +100,7 @@ def position_gain(state, sym):
 
 
 def exit_orders(state, feats, t):
-    """Tier exits plus the bar-70 flatten; returns (orders, selling)."""
+    """Tier exits plus the bar-68 flatten; returns (orders, selling)."""
     orders, selling = [], set()
     for sym in sorted(state.positions):
         close = state.close(sym)
@@ -120,7 +124,7 @@ def exit_orders(state, feats, t):
             orders.append(sell(sym, state.positions[sym].qty))
             selling.add(sym)
             book.cooling[sym] = t + (4 if gain > 0 else 6)
-    if t == 70:  # flat into the close of a 72-bar window
+    if t == 68:  # flatten early: flat into the close of a 72-bar window
         for sym in sorted(state.positions):
             if sym not in selling:
                 orders.append(sell(sym, state.positions[sym].qty))
